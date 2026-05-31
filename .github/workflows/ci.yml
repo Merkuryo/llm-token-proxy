@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    name: Syntax check & import test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install --quiet -r requirements.txt
+
+      - name: Syntax check — all modules
+        run: python -m py_compile pricing.py cache.py proxy.py
+
+      - name: Import test — pricing
+        run: |
+          python -c "
+          from pricing import calculate_cost, get_model_info, list_models, PRICING
+          assert isinstance(PRICING, dict), 'PRICING must be a dict'
+          assert len(list_models()) > 0, 'list_models() must return at least one model'
+          print(f'pricing.py OK — {len(list_models())} models loaded')
+          "
+
+      - name: Import test — cache
+        run: |
+          python -c "
+          from cache import CacheLayer
+          c = CacheLayer('redis://localhost:9999', ttl_seconds=60)   # unreachable Redis
+          assert not c.is_available(), 'unreachable Redis should return False'
+          key = c.make_cache_key('openai', 'gpt-4o', [{'role': 'user', 'content': 'hello'}], {})
+          assert len(key) == 64, 'cache key must be a 64-char SHA-256 hex digest'
+          assert c.get(key) is None, 'cache.get() must return None when unavailable'
+          print('cache.py OK')
+          "
+
+      - name: Import test — proxy app
+        run: |
+          python -c "
+          import proxy
+          assert proxy.app is not None, 'FastAPI app must be initialised'
+          print('proxy.py OK — FastAPI app loaded')
+          "
+
+      - name: Unit tests — pricing calculations
+        run: |
+          python -c "
+          from pricing import calculate_cost
+
+          # Known values
+          assert calculate_cost('gpt-4o', 1_000_000, 1_000_000) == 12.5, \
+              'gpt-4o: 2.5 input + 10.0 output = 12.5 per 1M tokens'
+          assert calculate_cost('gpt-4o-mini', 1_000_000, 1_000_000) == 0.75, \
+              'gpt-4o-mini: 0.15 + 0.6 = 0.75'
+          assert calculate_cost('llama3.2', 1_000_000, 1_000_000) == 0.0, \
+              'Ollama models are free'
+          assert calculate_cost('unknown-model-xyz', 100, 100) == 0.0, \
+              'Unknown models should return 0.0, not raise'
+          assert calculate_cost('gpt-4o', 0, 0) == 0.0, \
+              'Zero tokens should cost zero'
+
+          # Proportionality check
+          half_cost = calculate_cost('claude-opus-4-5', 500_000, 0)
+          full_cost = calculate_cost('claude-opus-4-5', 1_000_000, 0)
+          assert abs(full_cost - 2 * half_cost) < 1e-9, 'Cost must be linear in token count'
+
+          print('All pricing unit tests passed')
+          "
+
+      - name: Unit tests — cache key determinism
+        run: |
+          python -c "
+          from cache import CacheLayer
+          c = CacheLayer('redis://localhost:9999')
+
+          messages = [{'role': 'user', 'content': 'Hello, world!'}]
+          k1 = c.make_cache_key('openai', 'gpt-4o', messages, {'temperature': 0.7})
+          k2 = c.make_cache_key('openai', 'gpt-4o', messages, {'temperature': 0.7})
+          assert k1 == k2, 'Same inputs must produce the same cache key'
+
+          k3 = c.make_cache_key('openai', 'gpt-4o-mini', messages, {'temperature': 0.7})
+          assert k1 != k3, 'Different models must produce different cache keys'
+
+          k4 = c.make_cache_key('anthropic', 'gpt-4o', messages, {'temperature': 0.7})
+          assert k1 != k4, 'Different providers must produce different cache keys'
+
+          # Normalisation: trailing whitespace and case should not matter for content
+          messages_norm = [{'role': 'user', 'content': 'hello, world'}]
+          k5 = c.make_cache_key('openai', 'gpt-4o', messages_norm, {'temperature': 0.7})
+          assert k1 == k5, 'Normalised prompts must produce the same key'
+
+          print('All cache key tests passed')
+          "
